@@ -9,6 +9,9 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 // Skills 模块
 import { initSkillsDirectory, buildSkillsPrompt, seedExampleSkill } from './skill-loader.js';
 import skillsRouter from './skills-api.js';
+// Trace 模块
+import { traceCollector } from './trace/index.js';
+import tracesRouter from './traces-api.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -146,6 +149,8 @@ app.use(express.json({ limit: '50mb' }));
 
 // Skills API 路由
 app.use('/api/skills', skillsRouter);
+// Traces API 路由
+app.use('/api/traces', tracesRouter);
 
 // Chat endpoint using Claude Agent SDK
 app.post('/api/chat', async (req, res) => {
@@ -164,6 +169,9 @@ app.post('/api/chat', async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders();
+
+  // Trace: 声明变量（在 try 外部以便 catch 块可访问）
+  let trace;
 
   try {
     // Check if we have an existing Claude session for this chat
@@ -297,6 +305,16 @@ app.post('/api/chat', async (req, res) => {
       console.warn('[SKILLS] Failed to build skills prompt:', skillError.message);
     }
 
+    // Trace: 开始记录
+    trace = traceCollector.start({
+      chatId,
+      userId,
+      message,
+      sessionId: existingSessionId,
+      skills: [],
+      config: { maxTurns: serverConfig.maxTurns, sandboxEnabled: serverConfig.sandboxEnabled }
+    });
+
     // Stream responses from Claude Agent SDK
     for await (const chunk of query({
       prompt: enhancedPrompt,
@@ -314,6 +332,12 @@ app.post('/api/chat', async (req, res) => {
           res.write(
             `data: ${JSON.stringify({ type: 'session_init', session_id: newSessionId })}\n\n`
           );
+        }
+        // Trace: 记录 system init 事件
+        try {
+          trace.record(chunk);
+        } catch (_) {
+          /* 静默 */
         }
         continue;
       }
@@ -337,6 +361,12 @@ app.post('/api/chat', async (req, res) => {
             }
           }
         }
+        // Trace: 记录 assistant 消息
+        try {
+          trace.record(chunk);
+        } catch (_) {
+          /* 静默 */
+        }
         continue;
       }
 
@@ -348,6 +378,12 @@ app.post('/api/chat', async (req, res) => {
           tool_use_id: chunk.tool_use_id
         };
         res.write(`data: ${JSON.stringify(eventData)}\n\n`);
+        // Trace: 记录 tool_result 事件
+        try {
+          trace.record(chunk);
+        } catch (_) {
+          /* 静默 */
+        }
         continue;
       }
 
@@ -355,16 +391,30 @@ app.post('/api/chat', async (req, res) => {
       if (chunk.type !== 'system') {
         res.write(`data: ${JSON.stringify(chunk)}\n\n`);
       }
+      // Trace: 记录其他类型 chunk
+      try {
+        trace.record(chunk);
+      } catch (_) {
+        /* 静默 */
+      }
     }
 
     // Send completion signal
     res.write('data: {"type": "done"}\n\n');
     res.end();
     console.log('[CHAT] Stream completed');
+    // Trace: 异步落盘（不阻塞响应）
+    trace.finalize('success').catch(err => console.warn('[TRACE] Finalize error:', err)); /* 静默 */
   } catch (error) {
     console.error('[CHAT] Error:', error);
     res.write(`data: ${JSON.stringify({ type: 'error', message: error.message })}\n\n`);
     res.end();
+    // Trace: 记录错误状态
+    if (typeof trace !== 'undefined') {
+      trace.finalize('error').catch(() => {
+        /* 静默 */
+      });
+    }
   }
 });
 
